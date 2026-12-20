@@ -1,5 +1,9 @@
 name: CI
-on: [push]
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
 jobs:
   CI:
     runs-on: ubuntu-latest
@@ -39,6 +43,9 @@ jobs:
           CI: true
 
   CD:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     needs: CI
     runs-on: ubuntu-latest
     steps:
@@ -46,10 +53,55 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build image
-        run: docker build -t borodindmitriy/borodin.site:$GITHUB_SHA .
+        run: docker build --platform linux/amd64 -t borodindmitriy/borodin.site:"$GITHUB_SHA" .
 
       - name: Login to docker hub
-        run: echo "${{ secrets.DOCKER_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_ID }}" --password-stdin
+        env:
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          DOCKER_ID: ${{ secrets.DOCKER_ID }}
+        run: printf '%s\n' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_ID" --password-stdin
 
       - name: Publish code
-        run: docker push borodindmitriy/borodin.site:$GITHUB_SHA
+        id: publish
+        run: |
+          docker push borodindmitriy/borodin.site:"$GITHUB_SHA"
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' borodindmitriy/borodin.site:"$GITHUB_SHA" | awk -F@ '$1=="borodindmitriy/borodin.site" {print $2}')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: deploy-borodin-website
+    needs: CD
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: personal
+    permissions:
+      contents: read
+    concurrency:
+      group: deploy-borodin-website
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: master
+          persist-credentials: false
+      - name: Verify revision and request one service
+        shell: bash
+        env:
+          DIGEST: ${{ needs.CD.outputs.digest }}
+          SSH_HOST: ${{ secrets.PERSONAL_HOST }}
+          KNOWN_HOSTS: ${{ secrets.PERSONAL_KNOWN_HOSTS }}
+          DEPLOY_KEY: ${{ secrets.PERSONAL_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || { echo "Superseded by newer master"; exit 0; }
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          request="deploy $DIGEST"
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/known"; rmdir "$dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known"
+          ssh -T -F /dev/null -i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known" \
+            -o ConnectTimeout=10 "root@$SSH_HOST" "$request"
